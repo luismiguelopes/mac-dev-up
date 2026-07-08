@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # mac-dev-up: Safe macOS Dev Environment Updater
-# Version: 1.2.0
+# Version: 1.3.0
 # ==============================================================================
 
 set -euo pipefail
 IFS=$'\n\t'
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 REPO_URL="https://raw.githubusercontent.com/luismiguelopes/mac-dev-up/main/mac-dev-up.sh"
 CHECKSUM_URL="https://raw.githubusercontent.com/luismiguelopes/mac-dev-up/main/mac-dev-up.sh.sha256"
 
@@ -32,8 +32,11 @@ INSTALL_CRON=false
 UNINSTALL_CRON=false
 IS_CRON_RUN=false
 SHOW_STATUS=false
+SHOW_MODULES=false
 EXCLUDE_LIST=""
 ONLY_LIST=""
+CRON_SCHEDULE=""
+BG_TIMEOUT=1800
 
 RUN_ALL=true
 DO_BREW=false
@@ -47,6 +50,9 @@ DO_MISE=false
 DO_GO=false
 DO_PIPX=false
 DO_MAS=false
+DO_UV=false
+DO_GH=false
+DO_VSCODE=false
 
 # -------------------- COLORS --------------------
 RED='\033[0;31m'
@@ -83,7 +89,8 @@ run() {
 # -------------------- CONFIG FILE --------------------
 # Reads ~/.mac-dev-up.conf and applies settings as defaults.
 # Command-line arguments (parsed after this) always take precedence.
-# Supported keys: MODE (safe|full), FAST (true|false), EXCLUDE (comma-separated modules)
+# Supported keys: MODE (safe|full), FAST (true|false), EXCLUDE (comma-separated modules),
+# SCHEDULE (Day,HH:MM for --install-cron), TIMEOUT (fast-mode per-module timeout in seconds)
 load_config() {
   local config_file="$HOME/.mac-dev-up.conf"
   [ -f "$config_file" ] || return 0
@@ -94,6 +101,7 @@ load_config() {
     [[ "$key" =~ ^[[:space:]]*# ]] && continue
     [[ -z "${key//[[:space:]]/}" ]] && continue
     key="${key//[[:space:]]/}"
+    value="${value%%#*}"
     value="${value//[[:space:]]/}"
     case "$key" in
       MODE)
@@ -105,6 +113,12 @@ load_config() {
         ;;
       EXCLUDE)
         EXCLUDE_LIST="$value"
+        ;;
+      SCHEDULE)
+        CRON_SCHEDULE="$value"
+        ;;
+      TIMEOUT)
+        [[ "$value" =~ ^[0-9]+$ ]] && BG_TIMEOUT="$value"
         ;;
     esac
   done < "$config_file"
@@ -183,6 +197,20 @@ write_status_file() {
   } > "$status_dir/last-run.txt"
 }
 
+# launchd opens run.log/run.err with O_APPEND, so truncating them mid-run is
+# safe: subsequent writes land at the new end of file, not at a stale offset.
+rotate_logs() {
+  local log_dir="$HOME/Library/Logs/mac-dev-up" f size
+  for f in "$log_dir/run.log" "$log_dir/run.err"; do
+    [ -f "$f" ] || continue
+    size=$(stat -f%z "$f" 2>/dev/null || echo 0)
+    if [ "$size" -gt 1048576 ]; then
+      cp "$f" "$f.old"
+      : > "$f"
+    fi
+  done
+}
+
 # Wraps a module function to track its success/failure and elapsed time.
 # Calling the module inside an if-condition disables errexit within it, which
 # is what lets modules continue past failed commands; run() records every
@@ -206,57 +234,61 @@ check_updates() {
   if [ "$IS_CRON_RUN" = true ]; then return; fi
   log "Checking for script updates..."
 
-  local remote_version
-  remote_version=$(curl -sf "$REPO_URL" | grep '^VERSION=' | head -1 | cut -d'"' -f2 || echo "$VERSION")
-
-  if [ "$remote_version" != "$VERSION" ] && [ -n "$remote_version" ]; then
-    warn "New version available: $remote_version (Current: $VERSION)"
-    read -p "Do you want to update mac-dev-up? (y/n) " -n 1 -r
-    echo
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-      local tmp_script tmp_checksum install_path
-      tmp_script=$(mktemp)
-      tmp_checksum=$(mktemp)
-
-      log "Downloading new version..."
-      if ! curl -sfL "$REPO_URL" -o "$tmp_script"; then
-        warn "Download failed. Aborting update."
-        rm -f "$tmp_script" "$tmp_checksum"
-        return
-      fi
-
-      # Integrity check: verify SHA-256 against published checksum file.
-      # To publish: run `shasum -a 256 mac-dev-up.sh > mac-dev-up.sh.sha256` and commit it.
-      log "Verifying integrity..."
-      if curl -sfL "$CHECKSUM_URL" -o "$tmp_checksum" 2>/dev/null; then
-        local expected actual
-        expected=$(awk '{print $1}' "$tmp_checksum")
-        actual=$(shasum -a 256 "$tmp_script" | awk '{print $1}')
-        if [ "$expected" != "$actual" ]; then
-          warn "Checksum mismatch — aborting update for safety."
-          warn "  expected: $expected"
-          warn "  got:      $actual"
-          rm -f "$tmp_script" "$tmp_checksum"
-          return
-        fi
-        success "Integrity verified."
-      else
-        warn "Checksum file not found at remote — aborting update for safety."
-        rm -f "$tmp_script" "$tmp_checksum"
-        return
-      fi
-
-      install_path=$(command -v mac-dev-up || echo "/usr/local/bin/mac-dev-up")
-      sudo cp "$tmp_script" "$install_path"
-      sudo chmod +x "$install_path"
-      rm -f "$tmp_script" "$tmp_checksum"
-
-      success "Updated to $remote_version! Please restart the script."
-      exit 0
-    fi
-  else
-    success "mac-dev-up is up to date."
+  # Single download: the file used for the version check is the same one that
+  # gets checksum-verified and installed, so version and payload cannot diverge.
+  local tmp_script remote_version
+  tmp_script=$(mktemp)
+  if ! curl -sfL "$REPO_URL" -o "$tmp_script"; then
+    warn "Could not fetch remote version — skipping update check."
+    rm -f "$tmp_script"
+    return
   fi
+  remote_version=$(grep '^VERSION=' "$tmp_script" | head -1 | cut -d'"' -f2 || true)
+
+  if [ -z "$remote_version" ] || [ "$remote_version" = "$VERSION" ]; then
+    success "mac-dev-up is up to date."
+    rm -f "$tmp_script"
+    return
+  fi
+
+  warn "New version available: $remote_version (Current: $VERSION)"
+  read -p "Do you want to update mac-dev-up? (y/n) " -n 1 -r
+  echo
+  if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+    rm -f "$tmp_script"
+    return
+  fi
+
+  # Integrity check: verify SHA-256 against published checksum file.
+  # To publish: run `shasum -a 256 mac-dev-up.sh > mac-dev-up.sh.sha256` and commit it.
+  local tmp_checksum install_path
+  tmp_checksum=$(mktemp)
+  log "Verifying integrity..."
+  if curl -sfL "$CHECKSUM_URL" -o "$tmp_checksum" 2>/dev/null; then
+    local expected actual
+    expected=$(awk '{print $1}' "$tmp_checksum")
+    actual=$(shasum -a 256 "$tmp_script" | awk '{print $1}')
+    if [ "$expected" != "$actual" ]; then
+      warn "Checksum mismatch — aborting update for safety."
+      warn "  expected: $expected"
+      warn "  got:      $actual"
+      rm -f "$tmp_script" "$tmp_checksum"
+      return
+    fi
+    success "Integrity verified."
+  else
+    warn "Checksum file not found at remote — aborting update for safety."
+    rm -f "$tmp_script" "$tmp_checksum"
+    return
+  fi
+
+  install_path=$(command -v mac-dev-up || echo "/usr/local/bin/mac-dev-up")
+  sudo cp "$tmp_script" "$install_path"
+  sudo chmod +x "$install_path"
+  rm -f "$tmp_script" "$tmp_checksum"
+
+  success "Updated to $remote_version! Please restart the script."
+  exit 0
 }
 
 # -------------------- CONFIG + ARG PARSER --------------------
@@ -266,6 +298,7 @@ load_config
 for arg in "$@"; do
   case $arg in
     --install-cron)   INSTALL_CRON=true ;;
+    --install-cron=*) INSTALL_CRON=true; CRON_SCHEDULE="${arg#--install-cron=}" ;;
     --uninstall-cron) UNINSTALL_CRON=true ;;
     --cron)           IS_CRON_RUN=true; RUN_ALL=true ;;
     --version)        echo "mac-dev-up $VERSION"; exit 0 ;;
@@ -281,6 +314,9 @@ for arg in "$@"; do
     --go)             DO_GO=true;       RUN_ALL=false ;;
     --pipx)           DO_PIPX=true;     RUN_ALL=false ;;
     --mas)            DO_MAS=true;      RUN_ALL=false ;;
+    --uv)             DO_UV=true;       RUN_ALL=false ;;
+    --gh)             DO_GH=true;       RUN_ALL=false ;;
+    --vscode)         DO_VSCODE=true;   RUN_ALL=false ;;
     --safe)           MODE_SAFE=true ;;
     --full)           MODE_SAFE=false ;;
     --fast)           MODE_FAST=true ;;
@@ -289,6 +325,7 @@ for arg in "$@"; do
     --exclude=*)      EXCLUDE_LIST="${arg#--exclude=}" ;;
     --only=*)         ONLY_LIST="${arg#--only=}"; RUN_ALL=false ;;
     --status)         SHOW_STATUS=true ;;
+    --list-modules)   SHOW_MODULES=true ;;
     --help)
       echo "Usage: mac-dev-up [options]"
       echo ""
@@ -305,6 +342,9 @@ for arg in "$@"; do
       echo "  --go               Update Go toolchain"
       echo "  --pipx             Update all pipx-installed packages"
       echo "  --mas              Update Mac App Store apps (requires mas-cli)"
+      echo "  --uv               Update uv and all uv-installed tools"
+      echo "  --gh               Update GitHub CLI extensions"
+      echo "  --vscode           Update VS Code extensions"
       echo "  --only=LIST        Run only these modules (comma-separated, e.g. --only=brew,npm)"
       echo "  --exclude=LIST     Skip modules (comma-separated, e.g. --exclude=macos,ruby)"
       echo ""
@@ -315,14 +355,18 @@ for arg in "$@"; do
       echo "  --dry-run          Preview only"
       echo "  --verbose          Debug logs"
       echo "  --status           Show the result of the last run and exit"
+      echo "  --list-modules     List all modules and whether each tool is installed"
       echo "  --version          Print version and exit"
-      echo "  --install-cron     Install macOS LaunchAgent (Sundays 10:00 AM)"
+      echo "  --install-cron[=Day,HH:MM]"
+      echo "                     Install macOS LaunchAgent (default: Sun,10:00)"
       echo "  --uninstall-cron   Remove the macOS LaunchAgent"
       echo ""
       echo "Config file: ~/.mac-dev-up.conf"
       echo "  MODE=safe|full"
       echo "  FAST=true|false"
       echo "  EXCLUDE=module1,module2"
+      echo "  SCHEDULE=Day,HH:MM   (LaunchAgent schedule, default Sun,10:00)"
+      echo "  TIMEOUT=seconds      (fast-mode per-module timeout, default 1800)"
       exit 0
       ;;
     *) error "Unknown option: $arg" ;;
@@ -347,6 +391,9 @@ apply_only_list() {
       go)       DO_GO=true ;;
       pipx)     DO_PIPX=true ;;
       mas)      DO_MAS=true ;;
+      uv)       DO_UV=true ;;
+      gh)       DO_GH=true ;;
+      vscode)   DO_VSCODE=true ;;
       *) error "Unknown module in --only: $m" ;;
     esac
   done
@@ -369,9 +416,61 @@ if [ "$SHOW_STATUS" = true ]; then
   show_status
 fi
 
+# -------------------- MODULE LISTING --------------------
+list_modules() {
+  log "Available modules"
+  local entry name cmd
+  for entry in \
+    "macos:softwareupdate" "brew:brew" "mise:mise" "composer:composer" \
+    "python:python3" "npm:npm" "ruby:gem" "rust:rustup" "go:go" \
+    "pipx:pipx" "uv:uv" "mas:mas" "gh:gh" "vscode:code"; do
+    name="${entry%%:*}"
+    cmd="${entry#*:}"
+    if command -v "$cmd" >/dev/null; then
+      success "  $name — installed ($cmd)"
+    else
+      warn "  $name — not installed ($cmd not found)"
+    fi
+  done
+  exit 0
+}
+
+if [ "$SHOW_MODULES" = true ]; then
+  list_modules
+fi
+
 # -------------------- CRON INSTALLER --------------------
 install_cron() {
-  log "Installing macOS LaunchAgent for automated weekly updates (Sun 10:00 AM)..."
+  local sched day time hour minute weekday
+  sched="${CRON_SCHEDULE:-Sun,10:00}"
+  if [[ "$sched" != *,* ]] || [[ "$sched" != *:* ]]; then
+    error "Invalid schedule '$sched' — expected Day,HH:MM (e.g. Sun,10:00)"
+  fi
+  day=$(echo "${sched%%,*}" | tr '[:upper:]' '[:lower:]')
+  time="${sched#*,}"
+  hour="${time%%:*}"
+  minute="${time#*:}"
+  case "$day" in
+    sun) weekday=0 ;;
+    mon) weekday=1 ;;
+    tue) weekday=2 ;;
+    wed) weekday=3 ;;
+    thu) weekday=4 ;;
+    fri) weekday=5 ;;
+    sat) weekday=6 ;;
+    *) error "Invalid schedule day '$day' — use Sun, Mon, Tue, Wed, Thu, Fri or Sat" ;;
+  esac
+  if ! [[ "$hour" =~ ^[0-9]{1,2}$ ]] || [ "$hour" -gt 23 ]; then
+    error "Invalid schedule hour '$hour' — expected 0-23"
+  fi
+  if ! [[ "$minute" =~ ^[0-9]{1,2}$ ]] || [ "$minute" -gt 59 ]; then
+    error "Invalid schedule minute '$minute' — expected 0-59"
+  fi
+  # Strip leading zeros — plist <integer> values must be plain decimals
+  hour=$((10#$hour))
+  minute=$((10#$minute))
+
+  log "Installing macOS LaunchAgent for automated weekly updates ($sched)..."
 
   local plist_dir="$HOME/Library/LaunchAgents"
   local plist_file="$plist_dir/com.luismiguelopes.mac-dev-up.plist"
@@ -397,11 +496,11 @@ install_cron() {
     <key>StartCalendarInterval</key>
     <dict>
         <key>Weekday</key>
-        <integer>0</integer>
+        <integer>$weekday</integer>
         <key>Hour</key>
-        <integer>10</integer>
+        <integer>$hour</integer>
         <key>Minute</key>
-        <integer>0</integer>
+        <integer>$minute</integer>
     </dict>
     <key>RunAtLoad</key>
     <false/>
@@ -413,12 +512,12 @@ install_cron() {
 </plist>
 EOF
 
-  launchctl unload "$plist_file" 2>/dev/null || true
-  launchctl load "$plist_file"
+  launchctl bootout "gui/$(id -u)" "$plist_file" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$plist_file"
 
   success "LaunchAgent installed at $plist_file"
   success "Cron logs will be written to $log_dir/"
-  success "mac-dev-up will now run automatically every Sunday at 10:00 AM."
+  success "mac-dev-up will now run automatically every week ($sched)."
   exit 0
 }
 
@@ -433,7 +532,7 @@ uninstall_cron() {
     warn "LaunchAgent not found at $plist_file — nothing to remove."
     exit 0
   fi
-  launchctl unload "$plist_file" 2>/dev/null || true
+  launchctl bootout "gui/$(id -u)" "$plist_file" 2>/dev/null || true
   rm "$plist_file"
   success "LaunchAgent removed from $plist_file"
   exit 0
@@ -448,6 +547,16 @@ if [ "$IS_CRON_RUN" = false ]; then
   log "Pre-checks (v$VERSION)"
 else
   log "Silent Cron Run (v$VERSION)"
+  if pmset -g batt 2>/dev/null | grep -q "Battery Power"; then
+    warn "Running on battery power — skipping scheduled run."
+    exit 0
+  fi
+  rotate_logs
+  if command -v caffeinate >/dev/null; then
+    # Prevent idle sleep for the lifetime of this process; -w makes caffeinate
+    # exit on its own when the script does, so no cleanup trap is needed.
+    caffeinate -i -w $$ &
+  fi
 fi
 
 # Resilient Internet Check
@@ -713,6 +822,40 @@ update_mas() {
   run "mas upgrade"
 }
 
+update_uv() {
+  if ! command -v uv >/dev/null; then return; fi
+
+  local uv_path
+  uv_path=$(which uv)
+
+  log "uv update"
+  if [[ "$uv_path" == *"/homebrew/"* || "$uv_path" == *"/Homebrew/"* || "$uv_path" == "/usr/local/bin/uv" ]]; then
+    log "Homebrew uv detected — self-update handled by the brew module."
+  elif command -v mise >/dev/null && [[ "$uv_path" == *"/mise/"* ]]; then
+    log "mise uv detected — self-update handled by the mise module."
+  else
+    run "uv self update"
+  fi
+  run "uv tool upgrade --all"
+}
+
+update_gh() {
+  if ! command -v gh >/dev/null; then return; fi
+  # `gh extension list` exits non-zero when no extensions are installed
+  if ! gh extension list >/dev/null 2>&1; then
+    log "GitHub CLI found but no extensions installed — nothing to update."
+    return
+  fi
+  log "GitHub CLI extensions update"
+  run "gh extension upgrade --all"
+}
+
+update_vscode() {
+  if ! command -v code >/dev/null; then return; fi
+  log "VS Code extensions update"
+  run "code --update-extensions"
+}
+
 # -------------------- EXECUTION --------------------
 # Launches a module in the background for fast mode. Relies on bash dynamic
 # scoping: bg_pids/bg_names/bg_starts and tmp_dir are locals of run_selected.
@@ -738,6 +881,7 @@ run_selected() {
   if [ "$RUN_ALL" = true ]; then
     DO_BREW=true; DO_PYTHON=true; DO_NPM=true; DO_RUBY=true
     DO_MACOS=true; DO_COMPOSER=true; DO_RUST=true; DO_MISE=true; DO_GO=true; DO_PIPX=true; DO_MAS=true
+    DO_UV=true; DO_GH=true; DO_VSCODE=true
   fi
 
   if [ "$MODE_FAST" = true ]; then
@@ -760,14 +904,28 @@ run_selected() {
     [ "$DO_GO" = true ]       && ! is_excluded "go"       && launch_bg "go"       update_go
     [ "$DO_PIPX" = true ]     && ! is_excluded "pipx"     && launch_bg "pipx"     update_pipx
     [ "$DO_MAS" = true ]      && ! is_excluded "mas"      && launch_bg "mas"      update_mas
+    [ "$DO_UV" = true ]       && ! is_excluded "uv"       && launch_bg "uv"       update_uv
+    [ "$DO_GH" = true ]       && ! is_excluded "gh"       && launch_bg "gh"       update_gh
+    [ "$DO_VSCODE" = true ]   && ! is_excluded "vscode"   && launch_bg "vscode"   update_vscode
 
     # Collect results and print logs in launch order.
     # Length check required: expanding an empty array trips set -u on bash < 4.4.
     if [ ${#bg_pids[@]} -gt 0 ]; then
       local i
       for i in "${!bg_pids[@]}"; do
-        local name="${bg_names[$i]}" status="ok" end_time
-        wait "${bg_pids[$i]}" || status="failed"
+        local name="${bg_names[$i]}" pid="${bg_pids[$i]}" status="ok" end_time
+        # Watchdog: a hung module (e.g. a network call that never returns)
+        # would otherwise block `wait` forever on unattended runs.
+        while kill -0 "$pid" 2>/dev/null; do
+          if [ $(( $(date +%s) - ${bg_starts[$i]} )) -ge "$BG_TIMEOUT" ]; then
+            warn "Module '$name' timed out after ${BG_TIMEOUT}s — killing it."
+            pkill -P "$pid" 2>/dev/null || true
+            kill "$pid" 2>/dev/null || true
+            break
+          fi
+          sleep 1
+        done
+        wait "$pid" || status="failed"
         end_time=$(cat "$tmp_dir/${name}.end" 2>/dev/null || date +%s)
         record_result "$name" "$status" "$(( end_time - ${bg_starts[$i]} ))s"
         echo -e "\n${BLUE}=== $name ===${NC}"
@@ -787,6 +945,9 @@ run_selected() {
     [ "$DO_GO" = true ]       && ! is_excluded "go"       && run_module "go"       update_go
     [ "$DO_PIPX" = true ]     && ! is_excluded "pipx"     && run_module "pipx"     update_pipx
     [ "$DO_MAS" = true ]      && ! is_excluded "mas"      && run_module "mas"      update_mas
+    [ "$DO_UV" = true ]       && ! is_excluded "uv"       && run_module "uv"       update_uv
+    [ "$DO_GH" = true ]       && ! is_excluded "gh"       && run_module "gh"       update_gh
+    [ "$DO_VSCODE" = true ]   && ! is_excluded "vscode"   && run_module "vscode"   update_vscode
   fi
 
   # A disabled module leaves the last &&-list with status 1, which set -e would
@@ -814,13 +975,15 @@ fi
 if [ "$FAIL_COUNT" -gt 0 ]; then
   warn "Environment updated in ${TOTAL}s — ${FAIL_COUNT} of $((OK_COUNT + FAIL_COUNT)) modules failed: ${FAILED_NAMES}"
   if [ "$DRY_RUN" = false ]; then
-    osascript -e "display notification \"${FAIL_COUNT} of $((OK_COUNT + FAIL_COUNT)) modules failed: ${FAILED_NAMES}\" with title \"mac-dev-up\""
+    osascript -e "display notification \"${FAIL_COUNT} of $((OK_COUNT + FAIL_COUNT)) modules failed: ${FAILED_NAMES}\" with title \"mac-dev-up\"" || true
   fi
   exit 1
 fi
 
 success "Environment updated in ${TOTAL}s"
 
+# A failed notification (e.g. SSH session with no GUI) must not flip the
+# exit code of an otherwise successful run.
 if [ "$DRY_RUN" = false ]; then
-  osascript -e "display notification \"All ${OK_COUNT} modules updated successfully in ${TOTAL}s.\" with title \"mac-dev-up\""
+  osascript -e "display notification \"All ${OK_COUNT} modules updated successfully in ${TOTAL}s.\" with title \"mac-dev-up\"" || true
 fi

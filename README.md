@@ -8,7 +8,7 @@
 
 - **Safe Mode by Default** — avoids updates in system paths (System Python, System Ruby, global npm) to protect your OS. Smartly detects version managers (`NVM`, `ASDF`, `Pyenv`, `Rbenv`) and safely applies updates within them.
 - **Alternative Package Managers** — natively detects and updates global packages via `pnpm` or `yarn` as an alternative to `npm`.
-- **Fast Mode (Parallel Execution)** — runs independent tasks concurrently, tracking each background job individually and reporting its exit code.
+- **Fast Mode (Parallel Execution)** — runs independent tasks concurrently, tracking each background job individually and reporting its exit code. A per-module watchdog kills any job that hangs (default: 30 minutes, configurable via `TIMEOUT`).
 - **Per-Module Run Summary** — prints a summary at the end of every run showing which modules succeeded, which failed, and how long each one took.
 - **Config File Support** — persist your preferences in `~/.mac-dev-up.conf` without passing flags every time.
 - **Selective Runs** — run only the modules you want with `--only`, or skip specific ones with `--exclude` even when running `--all`.
@@ -19,7 +19,7 @@
 - **Resilient Internet Check** — validates connectivity before proceeding.
 - **Dry-Run Mode** — preview every command that would be executed without touching the system.
 - **macOS Native Notifications** — triggers a system notification when the update process completes, with real module counts (e.g. "1 of 9 modules failed: ruby").
-- **LaunchAgent Installer** — generates and registers a native macOS `LaunchAgent` that runs the script silently every Sunday at 10:00 AM, with full output logging.
+- **LaunchAgent Installer** — generates and registers a native macOS `LaunchAgent` that runs the script silently every week, with full output logging. The schedule is configurable (`--install-cron=Sat,09:00`), logs are rotated automatically, and scheduled runs skip when the Mac is on battery and keep it awake (`caffeinate`) while updating.
 
 ## Installation
 
@@ -51,6 +51,9 @@ mac-dev-up [options]
 | `--go` | Update Go toolchain (supports mise, asdf, and brew) |
 | `--pipx` | Update all pipx-installed packages via `pipx upgrade-all` |
 | `--mas` | Update Mac App Store apps (requires [mas-cli](https://github.com/mas-cli/mas)) |
+| `--uv` | Update [uv](https://github.com/astral-sh/uv) itself and all uv-installed tools |
+| `--gh` | Update all GitHub CLI extensions via `gh extension upgrade --all` |
+| `--vscode` | Update VS Code extensions via `code --update-extensions` |
 | `--only=LIST` | Run only specific modules, comma-separated (e.g. `--only=brew,npm`) |
 | `--exclude=LIST` | Skip specific modules, comma-separated (e.g. `--exclude=macos,ruby`) |
 
@@ -64,8 +67,9 @@ mac-dev-up [options]
 | `--dry-run` | Preview mode — shows what would run without making any changes |
 | `--verbose` | Detailed logs for debugging |
 | `--status` | Show the result of the last run and exit |
+| `--list-modules` | List all modules and whether each underlying tool is installed |
 | `--version` | Print the current version and exit |
-| `--install-cron` | Install a macOS `LaunchAgent` to run `mac-dev-up` silently every Sunday at 10:00 AM |
+| `--install-cron[=Day,HH:MM]` | Install a macOS `LaunchAgent` to run `mac-dev-up` silently every week (default: `Sun,10:00`) |
 | `--uninstall-cron` | Remove the macOS `LaunchAgent` |
 
 ### Run Summary
@@ -104,6 +108,8 @@ EXCLUDE = macos, ruby
 | `MODE` | `safe` \| `full` | Sets the update mode |
 | `FAST` | `true` \| `false` | Enables parallel execution |
 | `EXCLUDE` | comma-separated module names | Modules to skip on every run |
+| `SCHEDULE` | `Day,HH:MM` | LaunchAgent schedule used by `--install-cron` (default `Sun,10:00`) |
+| `TIMEOUT` | seconds | Fast-mode per-module timeout (default `1800`) |
 
 ## Automated Weekly Updates
 
@@ -113,7 +119,15 @@ Run once to install a native macOS LaunchAgent that executes `mac-dev-up` every 
 mac-dev-up --install-cron
 ```
 
-Logs are written to `~/Library/Logs/mac-dev-up/`:
+To pick a different day and time, pass a schedule (or set `SCHEDULE` in the config file):
+
+```bash
+mac-dev-up --install-cron=Sat,09:30
+```
+
+Scheduled runs are power-aware: they are skipped when the Mac is running on battery, and `caffeinate` keeps the machine awake while updates are in progress.
+
+Logs are written to `~/Library/Logs/mac-dev-up/` and rotated automatically once they exceed 1 MB (the previous log is kept as `.old`):
 
 ```
 ~/Library/Logs/mac-dev-up/run.log   # standard output
@@ -129,6 +143,8 @@ curl -O https://raw.githubusercontent.com/luismiguelopes/mac-dev-up/main/mac-dev
 shasum -a 256 -c mac-dev-up.sh.sha256
 ```
 
+> **Scope of this protection:** the checksum is published in the same repository as the script, so it protects against corrupted or truncated downloads — not against a compromised repository, since an attacker with write access could replace both files. Review the script before installing, as with any tool distributed this way.
+
 ## Supported Toolchains
 
 | Tool | Version Manager Support |
@@ -143,7 +159,10 @@ shasum -a 256 -c mac-dev-up.sh.sha256
 | mise | — |
 | Go | `mise`, `asdf`, `brew` |
 | pipx | — |
+| uv | `mise`, `brew` (self-update deferred to the managing module) |
 | Mac App Store | `mas-cli` |
+| GitHub CLI extensions | — |
+| VS Code extensions | — |
 
 ## License
 
