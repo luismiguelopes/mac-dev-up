@@ -18,7 +18,7 @@
 - **Sudo Heartbeat** — refreshes `sudo` in the background so you only need to enter your password once.
 - **Resilient Internet Check** — validates connectivity before proceeding.
 - **Dry-Run Mode** — preview every command that would be executed without touching the system.
-- **macOS Native Notifications** — triggers a system notification when the update process completes, with real module counts (e.g. "1 of 9 modules failed: ruby").
+- **macOS Native Notifications** — triggers a system notification when the update process completes, with real module counts (e.g. "1 of 9 modules failed: ruby"). Opt out with `--no-notify` or `NOTIFY=false` in the config file.
 - **LaunchAgent Installer** — generates and registers a native macOS `LaunchAgent` that runs the script silently every week, with full output logging. The schedule is configurable (`--install-cron=Sat,09:00`), logs are rotated automatically, and scheduled runs skip when the Mac is on battery and keep it awake (`caffeinate`) while updating.
 
 ## Installation
@@ -54,6 +54,8 @@ mac-dev-up [options]
 | `--uv` | Update [uv](https://github.com/astral-sh/uv) itself and all uv-installed tools |
 | `--gh` | Update all GitHub CLI extensions via `gh extension upgrade --all` |
 | `--vscode` | Update VS Code extensions via `code --update-extensions` |
+| `--bun` | Update the [Bun](https://bun.sh) runtime via `bun upgrade` |
+| `--deno` | Update the [Deno](https://deno.com) runtime via `deno upgrade` |
 | `--only=LIST` | Run only specific modules, comma-separated (e.g. `--only=brew,npm`) |
 | `--exclude=LIST` | Skip specific modules, comma-separated (e.g. `--exclude=macos,ruby`) |
 
@@ -66,6 +68,7 @@ mac-dev-up [options]
 | `--fast` | Parallel execution for independent tasks |
 | `--dry-run` | Preview mode — shows what would run without making any changes |
 | `--verbose` | Detailed logs for debugging |
+| `--no-notify` | Skip the macOS notification at the end of the run |
 | `--status` | Show the result of the last run and exit |
 | `--list-modules` | List all modules and whether each underlying tool is installed |
 | `--version` | Print the current version and exit |
@@ -110,6 +113,7 @@ EXCLUDE = macos, ruby
 | `EXCLUDE` | comma-separated module names | Modules to skip on every run |
 | `SCHEDULE` | `Day,HH:MM` | LaunchAgent schedule used by `--install-cron` (default `Sun,10:00`) |
 | `TIMEOUT` | seconds | Fast-mode per-module timeout (default `1800`) |
+| `NOTIFY` | `true` \| `false` | macOS notification at the end of the run (default `true`) |
 
 ## Automated Weekly Updates
 
@@ -160,6 +164,8 @@ shasum -a 256 -c mac-dev-up.sh.sha256
 | Go | `mise`, `asdf`, `brew` |
 | pipx | — |
 | uv | `mise`, `brew` (self-update deferred to the managing module) |
+| Bun | `mise`, `asdf`, `brew` (update deferred to the managing module) |
+| Deno | `mise`, `asdf`, `brew` (update deferred to the managing module) |
 | Mac App Store | `mas-cli` |
 | GitHub CLI extensions | — |
 | VS Code extensions | — |

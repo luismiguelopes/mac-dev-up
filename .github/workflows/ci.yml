@@ -37,7 +37,7 @@ jobs:
 
       # Regression: empty background-job array crashed on bash 3.2 (v1.0.9)
       - name: Dry-run fast mode with all background modules excluded
-        run: /bin/bash mac-dev-up.sh --cron --dry-run --fast --exclude=composer,python,npm,ruby,rust,go,pipx,mas,uv,gh,vscode
+        run: /bin/bash mac-dev-up.sh --cron --dry-run --fast --exclude=composer,python,npm,ruby,rust,go,pipx,mas,uv,gh,vscode,bun,deno
 
       - name: Dry-run with --only
         run: /bin/bash mac-dev-up.sh --cron --dry-run --only=brew,rust

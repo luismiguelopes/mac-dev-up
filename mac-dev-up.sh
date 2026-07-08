@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # mac-dev-up: Safe macOS Dev Environment Updater
-# Version: 1.3.0
+# Version: 1.4.0
 # ==============================================================================
 
 set -euo pipefail
 IFS=$'\n\t'
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 REPO_URL="https://raw.githubusercontent.com/luismiguelopes/mac-dev-up/main/mac-dev-up.sh"
 CHECKSUM_URL="https://raw.githubusercontent.com/luismiguelopes/mac-dev-up/main/mac-dev-up.sh.sha256"
 
@@ -37,6 +37,7 @@ EXCLUDE_LIST=""
 ONLY_LIST=""
 CRON_SCHEDULE=""
 BG_TIMEOUT=1800
+NOTIFY=true
 
 RUN_ALL=true
 DO_BREW=false
@@ -53,6 +54,8 @@ DO_MAS=false
 DO_UV=false
 DO_GH=false
 DO_VSCODE=false
+DO_BUN=false
+DO_DENO=false
 
 # -------------------- COLORS --------------------
 RED='\033[0;31m'
@@ -90,7 +93,8 @@ run() {
 # Reads ~/.mac-dev-up.conf and applies settings as defaults.
 # Command-line arguments (parsed after this) always take precedence.
 # Supported keys: MODE (safe|full), FAST (true|false), EXCLUDE (comma-separated modules),
-# SCHEDULE (Day,HH:MM for --install-cron), TIMEOUT (fast-mode per-module timeout in seconds)
+# SCHEDULE (Day,HH:MM for --install-cron), TIMEOUT (fast-mode per-module timeout in seconds),
+# NOTIFY (true|false)
 load_config() {
   local config_file="$HOME/.mac-dev-up.conf"
   [ -f "$config_file" ] || return 0
@@ -119,6 +123,9 @@ load_config() {
         ;;
       TIMEOUT)
         [[ "$value" =~ ^[0-9]+$ ]] && BG_TIMEOUT="$value"
+        ;;
+      NOTIFY)
+        [[ "$value" == "false" ]] && NOTIFY=false
         ;;
     esac
   done < "$config_file"
@@ -317,6 +324,9 @@ for arg in "$@"; do
     --uv)             DO_UV=true;       RUN_ALL=false ;;
     --gh)             DO_GH=true;       RUN_ALL=false ;;
     --vscode)         DO_VSCODE=true;   RUN_ALL=false ;;
+    --bun)            DO_BUN=true;      RUN_ALL=false ;;
+    --deno)           DO_DENO=true;     RUN_ALL=false ;;
+    --no-notify)      NOTIFY=false ;;
     --safe)           MODE_SAFE=true ;;
     --full)           MODE_SAFE=false ;;
     --fast)           MODE_FAST=true ;;
@@ -345,6 +355,8 @@ for arg in "$@"; do
       echo "  --uv               Update uv and all uv-installed tools"
       echo "  --gh               Update GitHub CLI extensions"
       echo "  --vscode           Update VS Code extensions"
+      echo "  --bun              Update the Bun runtime"
+      echo "  --deno             Update the Deno runtime"
       echo "  --only=LIST        Run only these modules (comma-separated, e.g. --only=brew,npm)"
       echo "  --exclude=LIST     Skip modules (comma-separated, e.g. --exclude=macos,ruby)"
       echo ""
@@ -354,6 +366,7 @@ for arg in "$@"; do
       echo "  --fast             Parallel execution"
       echo "  --dry-run          Preview only"
       echo "  --verbose          Debug logs"
+      echo "  --no-notify        Skip the macOS notification at the end of the run"
       echo "  --status           Show the result of the last run and exit"
       echo "  --list-modules     List all modules and whether each tool is installed"
       echo "  --version          Print version and exit"
@@ -367,6 +380,7 @@ for arg in "$@"; do
       echo "  EXCLUDE=module1,module2"
       echo "  SCHEDULE=Day,HH:MM   (LaunchAgent schedule, default Sun,10:00)"
       echo "  TIMEOUT=seconds      (fast-mode per-module timeout, default 1800)"
+      echo "  NOTIFY=true|false    (macOS notification at the end of the run)"
       exit 0
       ;;
     *) error "Unknown option: $arg" ;;
@@ -394,6 +408,8 @@ apply_only_list() {
       uv)       DO_UV=true ;;
       gh)       DO_GH=true ;;
       vscode)   DO_VSCODE=true ;;
+      bun)      DO_BUN=true ;;
+      deno)     DO_DENO=true ;;
       *) error "Unknown module in --only: $m" ;;
     esac
   done
@@ -423,7 +439,7 @@ list_modules() {
   for entry in \
     "macos:softwareupdate" "brew:brew" "mise:mise" "composer:composer" \
     "python:python3" "npm:npm" "ruby:gem" "rust:rustup" "go:go" \
-    "pipx:pipx" "uv:uv" "mas:mas" "gh:gh" "vscode:code"; do
+    "pipx:pipx" "uv:uv" "bun:bun" "deno:deno" "mas:mas" "gh:gh" "vscode:code"; do
     name="${entry%%:*}"
     cmd="${entry#*:}"
     if command -v "$cmd" >/dev/null; then
@@ -856,6 +872,50 @@ update_vscode() {
   run "code --update-extensions"
 }
 
+update_bun() {
+  if ! command -v bun >/dev/null; then return; fi
+
+  local bun_path
+  bun_path=$(which bun)
+
+  if [[ "$bun_path" == *"/homebrew/"* || "$bun_path" == *"/Homebrew/"* || "$bun_path" == "/usr/local/bin/bun" ]]; then
+    log "Homebrew Bun detected — handled by the brew module."
+    return
+  fi
+  if command -v mise >/dev/null && [[ "$bun_path" == *"/mise/"* ]]; then
+    log "mise Bun detected — handled by the mise module."
+    return
+  fi
+  if command -v asdf >/dev/null && [[ "$bun_path" == *"/asdf/"* || "$bun_path" == *".asdf"* ]]; then
+    warn "ASDF Bun detected. Update via: asdf install bun <version>"
+    return
+  fi
+  log "Bun update"
+  run "bun upgrade"
+}
+
+update_deno() {
+  if ! command -v deno >/dev/null; then return; fi
+
+  local deno_path
+  deno_path=$(which deno)
+
+  if [[ "$deno_path" == *"/homebrew/"* || "$deno_path" == *"/Homebrew/"* || "$deno_path" == "/usr/local/bin/deno" ]]; then
+    log "Homebrew Deno detected — handled by the brew module."
+    return
+  fi
+  if command -v mise >/dev/null && [[ "$deno_path" == *"/mise/"* ]]; then
+    log "mise Deno detected — handled by the mise module."
+    return
+  fi
+  if command -v asdf >/dev/null && [[ "$deno_path" == *"/asdf/"* || "$deno_path" == *".asdf"* ]]; then
+    warn "ASDF Deno detected. Update via: asdf install deno <version>"
+    return
+  fi
+  log "Deno update"
+  run "deno upgrade"
+}
+
 # -------------------- EXECUTION --------------------
 # Launches a module in the background for fast mode. Relies on bash dynamic
 # scoping: bg_pids/bg_names/bg_starts and tmp_dir are locals of run_selected.
@@ -881,7 +941,7 @@ run_selected() {
   if [ "$RUN_ALL" = true ]; then
     DO_BREW=true; DO_PYTHON=true; DO_NPM=true; DO_RUBY=true
     DO_MACOS=true; DO_COMPOSER=true; DO_RUST=true; DO_MISE=true; DO_GO=true; DO_PIPX=true; DO_MAS=true
-    DO_UV=true; DO_GH=true; DO_VSCODE=true
+    DO_UV=true; DO_GH=true; DO_VSCODE=true; DO_BUN=true; DO_DENO=true
   fi
 
   if [ "$MODE_FAST" = true ]; then
@@ -907,6 +967,8 @@ run_selected() {
     [ "$DO_UV" = true ]       && ! is_excluded "uv"       && launch_bg "uv"       update_uv
     [ "$DO_GH" = true ]       && ! is_excluded "gh"       && launch_bg "gh"       update_gh
     [ "$DO_VSCODE" = true ]   && ! is_excluded "vscode"   && launch_bg "vscode"   update_vscode
+    [ "$DO_BUN" = true ]      && ! is_excluded "bun"      && launch_bg "bun"      update_bun
+    [ "$DO_DENO" = true ]     && ! is_excluded "deno"     && launch_bg "deno"     update_deno
 
     # Collect results and print logs in launch order.
     # Length check required: expanding an empty array trips set -u on bash < 4.4.
@@ -948,6 +1010,8 @@ run_selected() {
     [ "$DO_UV" = true ]       && ! is_excluded "uv"       && run_module "uv"       update_uv
     [ "$DO_GH" = true ]       && ! is_excluded "gh"       && run_module "gh"       update_gh
     [ "$DO_VSCODE" = true ]   && ! is_excluded "vscode"   && run_module "vscode"   update_vscode
+    [ "$DO_BUN" = true ]      && ! is_excluded "bun"      && run_module "bun"      update_bun
+    [ "$DO_DENO" = true ]     && ! is_excluded "deno"     && run_module "deno"     update_deno
   fi
 
   # A disabled module leaves the last &&-list with status 1, which set -e would
@@ -974,7 +1038,7 @@ fi
 
 if [ "$FAIL_COUNT" -gt 0 ]; then
   warn "Environment updated in ${TOTAL}s — ${FAIL_COUNT} of $((OK_COUNT + FAIL_COUNT)) modules failed: ${FAILED_NAMES}"
-  if [ "$DRY_RUN" = false ]; then
+  if [ "$DRY_RUN" = false ] && [ "$NOTIFY" = true ]; then
     osascript -e "display notification \"${FAIL_COUNT} of $((OK_COUNT + FAIL_COUNT)) modules failed: ${FAILED_NAMES}\" with title \"mac-dev-up\"" || true
   fi
   exit 1
@@ -984,6 +1048,6 @@ success "Environment updated in ${TOTAL}s"
 
 # A failed notification (e.g. SSH session with no GUI) must not flip the
 # exit code of an otherwise successful run.
-if [ "$DRY_RUN" = false ]; then
+if [ "$DRY_RUN" = false ] && [ "$NOTIFY" = true ]; then
   osascript -e "display notification \"All ${OK_COUNT} modules updated successfully in ${TOTAL}s.\" with title \"mac-dev-up\"" || true
 fi
