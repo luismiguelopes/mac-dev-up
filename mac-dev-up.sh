@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # mac-dev-up: Safe macOS Dev Environment Updater
-# Version: 1.4.0
+# Version: 1.5.0
 # ==============================================================================
 
 set -euo pipefail
 IFS=$'\n\t'
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 REPO_URL="https://raw.githubusercontent.com/luismiguelopes/mac-dev-up/main/mac-dev-up.sh"
 CHECKSUM_URL="https://raw.githubusercontent.com/luismiguelopes/mac-dev-up/main/mac-dev-up.sh.sha256"
 
@@ -38,6 +38,8 @@ ONLY_LIST=""
 CRON_SCHEDULE=""
 BG_TIMEOUT=1800
 NOTIFY=true
+BREW_SKIP=""
+BREW_TIMEOUT=3600
 
 RUN_ALL=true
 DO_BREW=false
@@ -89,12 +91,56 @@ run() {
   fi
 }
 
+# Stopping each process before walking its children keeps it from spawning
+# new ones mid-walk (brew → ruby → ninja → clang), so nothing is orphaned.
+kill_tree() {
+  local pid="$1" child
+  kill -STOP "$pid" 2>/dev/null || true
+  for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+    kill_tree "$child"
+  done
+  kill -TERM "$pid" 2>/dev/null || true
+  kill -CONT "$pid" 2>/dev/null || true
+}
+
+# Same semantics as run(), plus a deadline (0 disables it). macOS has no
+# timeout(1). The command runs as an async job, which ignores SIGINT when job
+# control is off, so the trap forwards Ctrl-C/TERM to it explicitly.
+run_with_timeout() {
+  local limit="$1" start pid
+  shift
+  if [ "$DRY_RUN" = true ] || [ "$limit" -eq 0 ]; then
+    run "$@"
+    return
+  fi
+  [ "$VERBOSE" = true ] && echo "[RUN] $* (timeout ${limit}s)"
+  start=$(date +%s)
+  bash -c "$*" &
+  pid=$!
+  # shellcheck disable=SC2064
+  trap "kill_tree $pid; exit 130" INT TERM
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ $(( $(date +%s) - start )) -ge "$limit" ]; then
+      warn "Timed out after ${limit}s — stopping: $*"
+      kill_tree "$pid"
+      break
+    fi
+    sleep 1
+  done
+  trap - INT TERM
+  if ! wait "$pid" 2>/dev/null; then
+    RUN_FAILURES=$((RUN_FAILURES + 1))
+    warn "Command failed: $*"
+    return 1
+  fi
+}
+
 # -------------------- CONFIG FILE --------------------
 # Reads ~/.mac-dev-up.conf and applies settings as defaults.
 # Command-line arguments (parsed after this) always take precedence.
 # Supported keys: MODE (safe|full), FAST (true|false), EXCLUDE (comma-separated modules),
 # SCHEDULE (Day,HH:MM for --install-cron), TIMEOUT (fast-mode per-module timeout in seconds),
-# NOTIFY (true|false)
+# NOTIFY (true|false), BREW_SKIP (comma-separated formulae), BREW_TIMEOUT (seconds, 0 = none)
 load_config() {
   local config_file="$HOME/.mac-dev-up.conf"
   [ -f "$config_file" ] || return 0
@@ -127,19 +173,29 @@ load_config() {
       NOTIFY)
         [[ "$value" == "false" ]] && NOTIFY=false
         ;;
+      BREW_SKIP)
+        BREW_SKIP="$value"
+        ;;
+      BREW_TIMEOUT)
+        [[ "$value" =~ ^[0-9]+$ ]] && BREW_TIMEOUT="$value"
+        ;;
     esac
   done < "$config_file"
 }
 
 # -------------------- EXCLUDE HELPER --------------------
-is_excluded() {
-  local module="$1" item
+in_csv_list() {
+  local needle="$1" list="$2" item
   local IFS=','
-  for item in $EXCLUDE_LIST; do
+  for item in $list; do
     item="${item//[[:space:]]/}"
-    [ "$item" = "$module" ] && return 0
+    [ "$item" = "$needle" ] && return 0
   done
   return 1
+}
+
+is_excluded() {
+  in_csv_list "$1" "$EXCLUDE_LIST"
 }
 
 # -------------------- SUMMARY TRACKING --------------------
@@ -381,6 +437,8 @@ for arg in "$@"; do
       echo "  SCHEDULE=Day,HH:MM   (LaunchAgent schedule, default Sun,10:00)"
       echo "  TIMEOUT=seconds      (fast-mode per-module timeout, default 1800)"
       echo "  NOTIFY=true|false    (macOS notification at the end of the run)"
+      echo "  BREW_SKIP=f1,f2      (Homebrew formulae never upgraded, e.g. llvm,gcc)"
+      echo "  BREW_TIMEOUT=seconds (limit for brew formula upgrades, default 3600, 0 = none)"
       exit 0
       ;;
     *) error "Unknown option: $arg" ;;
@@ -635,7 +693,27 @@ update_brew() {
 
   log "Homebrew update"
   run "$brew_cmd update"
-  run "$brew_cmd upgrade"
+
+  # Intel Macs no longer get bottles, so every formula upgrade is a source
+  # build; BREW_SKIP keeps heavy ones (llvm, gcc) out and BREW_TIMEOUT caps it.
+  local upgrade_list="" skipped="" f
+  if [ -n "$BREW_SKIP" ]; then
+    for f in $("$brew_cmd" outdated --formula --quiet 2>/dev/null || true); do
+      if in_csv_list "$f" "$BREW_SKIP" || in_csv_list "${f##*/}" "$BREW_SKIP"; then
+        skipped="${skipped:+$skipped, }$f"
+      else
+        upgrade_list="$upgrade_list $f"
+      fi
+    done
+    [ -n "$skipped" ] && warn "Skipping formulae listed in BREW_SKIP: $skipped"
+    if [ -n "$upgrade_list" ]; then
+      run_with_timeout "$BREW_TIMEOUT" "$brew_cmd upgrade --formula$upgrade_list"
+    else
+      success "No formulae to upgrade."
+    fi
+  else
+    run_with_timeout "$BREW_TIMEOUT" "$brew_cmd upgrade --formula"
+  fi
 
   if [ "$MODE_SAFE" = false ]; then
     log "Brew Casks (Aggressive)"
@@ -981,8 +1059,7 @@ run_selected() {
         while kill -0 "$pid" 2>/dev/null; do
           if [ $(( $(date +%s) - ${bg_starts[$i]} )) -ge "$BG_TIMEOUT" ]; then
             warn "Module '$name' timed out after ${BG_TIMEOUT}s — killing it."
-            pkill -P "$pid" 2>/dev/null || true
-            kill "$pid" 2>/dev/null || true
+            kill_tree "$pid"
             break
           fi
           sleep 1

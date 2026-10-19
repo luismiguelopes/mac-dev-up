@@ -114,6 +114,12 @@ EXCLUDE = macos, ruby
 | `SCHEDULE` | `Day,HH:MM` | LaunchAgent schedule used by `--install-cron` (default `Sun,10:00`) |
 | `TIMEOUT` | seconds | Fast-mode per-module timeout (default `1800`) |
 | `NOTIFY` | `true` \| `false` | macOS notification at the end of the run (default `true`) |
+| `BREW_SKIP` | comma-separated formula names | Homebrew formulae that are never upgraded (e.g. `llvm, gcc`) |
+| `BREW_TIMEOUT` | seconds | Limit for the Homebrew formula upgrade (default `3600`, `0` = no limit) |
+
+### Intel Macs and Homebrew
+
+Homebrew no longer publishes bottles for Intel Macs, so every formula upgrade is compiled locally — heavy formulae such as `llvm` or `gcc` can take hours. Use `BREW_SKIP` to keep them out of the upgrade and `BREW_TIMEOUT` to stop a build that runs too long. Note that a skipped formula can still be upgraded when another formula being upgraded requires a newer version of it; use `brew pin <formula>` for a hard block. Casks are unaffected.
 
 ## Automated Weekly Updates
 
