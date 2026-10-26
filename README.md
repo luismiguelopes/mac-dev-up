@@ -119,7 +119,7 @@ EXCLUDE = macos, ruby
 
 ### Intel Macs and Homebrew
 
-Homebrew no longer publishes bottles for Intel Macs, so every formula upgrade is compiled locally — heavy formulae such as `llvm` or `gcc` can take hours. Use `BREW_SKIP` to keep them out of the upgrade and `BREW_TIMEOUT` to stop a build that runs too long. Note that a skipped formula can still be upgraded when another formula being upgraded requires a newer version of it; use `brew pin <formula>` for a hard block. Casks are unaffected.
+Homebrew no longer publishes bottles for Intel Macs, so every formula upgrade is compiled locally — heavy formulae such as `llvm` or `gcc` can take hours. Use `BREW_SKIP` to keep them out of the upgrade and `BREW_TIMEOUT` to stop a build that runs too long. If one formula fails (e.g. a broken download), the remaining formulae are retried one at a time, so a single failure doesn't block the others; the summary lists the formulae that failed. Note that a skipped formula can still be upgraded when another formula being upgraded requires a newer version of it; use `brew pin <formula>` for a hard block — but a pinned formula makes the upgrade of anything that needs its latest version fail. Casks are unaffected.
 
 ## Automated Weekly Updates
 

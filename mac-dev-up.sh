@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # mac-dev-up: Safe macOS Dev Environment Updater
-# Version: 1.5.0
+# Version: 1.6.0
 # ==============================================================================
 
 set -euo pipefail
 IFS=$'\n\t'
 
-VERSION="1.5.0"
+VERSION="1.6.0"
 REPO_URL="https://raw.githubusercontent.com/luismiguelopes/mac-dev-up/main/mac-dev-up.sh"
 CHECKSUM_URL="https://raw.githubusercontent.com/luismiguelopes/mac-dev-up/main/mac-dev-up.sh.sha256"
 
@@ -103,11 +103,11 @@ kill_tree() {
   kill -CONT "$pid" 2>/dev/null || true
 }
 
-# Same semantics as run(), plus a deadline (0 disables it). macOS has no
-# timeout(1). The command runs as an async job, which ignores SIGINT when job
+# Same semantics as run(), plus a deadline (0 disables it); returns 124 on
+# expiry, like timeout(1), which macOS does not have. The command runs as an async job, which ignores SIGINT when job
 # control is off, so the trap forwards Ctrl-C/TERM to it explicitly.
 run_with_timeout() {
-  local limit="$1" start pid
+  local limit="$1" start pid timed_out=false
   shift
   if [ "$DRY_RUN" = true ] || [ "$limit" -eq 0 ]; then
     run "$@"
@@ -123,6 +123,7 @@ run_with_timeout() {
     if [ $(( $(date +%s) - start )) -ge "$limit" ]; then
       warn "Timed out after ${limit}s — stopping: $*"
       kill_tree "$pid"
+      timed_out=true
       break
     fi
     sleep 1
@@ -130,6 +131,7 @@ run_with_timeout() {
   trap - INT TERM
   if ! wait "$pid" 2>/dev/null; then
     RUN_FAILURES=$((RUN_FAILURES + 1))
+    if [ "$timed_out" = true ]; then return 124; fi
     warn "Command failed: $*"
     return 1
   fi
@@ -662,6 +664,14 @@ update_macos() {
   run "sudo softwareupdate --install --all"
 }
 
+brew_upgradable() {
+  local f list=""
+  for f in $("$1" outdated --formula --quiet 2>/dev/null || true); do
+    in_csv_list "$f" "$BREW_SKIP" || in_csv_list "${f##*/}" "$BREW_SKIP" || list="$list$f"$'\n'
+  done
+  printf '%s' "$list"
+}
+
 update_brew() {
   local brew_cmd="brew"
 
@@ -696,23 +706,41 @@ update_brew() {
 
   # Intel Macs no longer get bottles, so every formula upgrade is a source
   # build; BREW_SKIP keeps heavy ones (llvm, gcc) out and BREW_TIMEOUT caps it.
-  local upgrade_list="" skipped="" f
-  if [ -n "$BREW_SKIP" ]; then
-    for f in $("$brew_cmd" outdated --formula --quiet 2>/dev/null || true); do
-      if in_csv_list "$f" "$BREW_SKIP" || in_csv_list "${f##*/}" "$BREW_SKIP"; then
-        skipped="${skipped:+$skipped, }$f"
-      else
-        upgrade_list="$upgrade_list $f"
-      fi
-    done
-    [ -n "$skipped" ] && warn "Skipping formulae listed in BREW_SKIP: $skipped"
-    if [ -n "$upgrade_list" ]; then
-      run_with_timeout "$BREW_TIMEOUT" "$brew_cmd upgrade --formula$upgrade_list"
-    else
-      success "No formulae to upgrade."
+  local upgrade_list skipped="" f
+  for f in $("$brew_cmd" outdated --formula --quiet 2>/dev/null || true); do
+    if in_csv_list "$f" "$BREW_SKIP" || in_csv_list "${f##*/}" "$BREW_SKIP"; then
+      skipped="${skipped:+$skipped, }$f"
     fi
+  done
+  [ -n "$skipped" ] && warn "Skipping formulae listed in BREW_SKIP: $skipped"
+  upgrade_list=$(brew_upgradable "$brew_cmd")
+
+  # A single failing formula (e.g. a dead download) aborts brew's whole batch,
+  # so on failure the still-outdated ones are retried one at a time within the
+  # same deadline; the module is only failed by formulae that fail on their own.
+  local deadline=0 limit rc=0 failures_before="$RUN_FAILURES" failed=""
+  [ "$BREW_TIMEOUT" -gt 0 ] && deadline=$(( $(date +%s) + BREW_TIMEOUT ))
+  if [ -z "$upgrade_list" ]; then
+    success "No formulae to upgrade."
   else
-    run_with_timeout "$BREW_TIMEOUT" "$brew_cmd upgrade --formula"
+    run_with_timeout "$BREW_TIMEOUT" "$brew_cmd upgrade --formula ${upgrade_list//$'\n'/ }" || rc=$?
+  fi
+  if [ "$rc" -eq 1 ] && [ "$DRY_RUN" = false ]; then
+    RUN_FAILURES="$failures_before"
+    warn "Batch upgrade failed — retrying the remaining formulae one at a time."
+    for f in $(brew_upgradable "$brew_cmd"); do
+      limit=0
+      if [ "$deadline" -gt 0 ]; then
+        limit=$(( deadline - $(date +%s) ))
+        if [ "$limit" -le 0 ]; then
+          RUN_FAILURES=$((RUN_FAILURES + 1))
+          failed="${failed:+$failed, }$f (no time left)"
+          continue
+        fi
+      fi
+      run_with_timeout "$limit" "$brew_cmd upgrade --formula $f" || failed="${failed:+$failed, }$f"
+    done
+    [ -n "$failed" ] && warn "Formulae that failed to upgrade: $failed"
   fi
 
   if [ "$MODE_SAFE" = false ]; then
