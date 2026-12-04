@@ -114,12 +114,24 @@ EXCLUDE = macos, ruby
 | `SCHEDULE` | `Day,HH:MM` | LaunchAgent schedule used by `--install-cron` (default `Sun,10:00`) |
 | `TIMEOUT` | seconds | Fast-mode per-module timeout (default `1800`) |
 | `NOTIFY` | `true` \| `false` | macOS notification at the end of the run (default `true`) |
-| `BREW_SKIP` | comma-separated formula names | Homebrew formulae that are never upgraded (e.g. `llvm, gcc`) |
+| `BREW_SKIP` | comma-separated formula names | Homebrew formulae that are never built from source (e.g. `llvm, gcc`); still upgraded from a prebuilt bottle |
 | `BREW_TIMEOUT` | seconds | Limit for the Homebrew formula upgrade (default `3600`, `0` = no limit) |
+| `BOTTLE_REPO` | `owner/repo` | GitHub repository whose release holds prebuilt bottles (see below) |
+| `BOTTLE_TAG` | release tag | Release in `BOTTLE_REPO` to read bottles from (default `sequoia`) |
 
 ### Intel Macs and Homebrew
 
 Homebrew no longer publishes bottles for Intel Macs, so every formula upgrade is compiled locally — heavy formulae such as `llvm` or `gcc` can take hours. Use `BREW_SKIP` to keep them out of the upgrade and `BREW_TIMEOUT` to stop a build that runs too long. If one formula fails (e.g. a broken download), the remaining formulae are retried one at a time, so a single failure doesn't block the others; the summary lists the formulae that failed. Note that a skipped formula can still be upgraded when another formula being upgraded requires a newer version of it; use `brew pin <formula>` for a hard block — but a pinned formula makes the upgrade of anything that needs its latest version fail. Casks are unaffected.
+
+#### Prebuilt bottles from GitHub Actions
+
+Instead of compiling locally, the bottles can be built on GitHub's Intel macOS runners — see [mac-dev-up-bottles](https://github.com/luismiguelopes/mac-dev-up-bottles) for the workflow (fork it and list your own formulae in `formulae.txt`). Then point mac-dev-up at it:
+
+```ini
+BOTTLE_REPO = luismiguelopes/mac-dev-up-bottles
+```
+
+Before `brew upgrade`, the brew module reads the release's `manifest.txt` and, for every outdated formula whose bottle matches the version Homebrew wants, downloads it, verifies its SHA-256 against the manifest and installs it. Formulae without a matching bottle go through the normal upgrade, with `BREW_SKIP` and `BREW_TIMEOUT` applying as usual. GitHub retires its last Intel runner image in fall 2027.
 
 ## Automated Weekly Updates
 

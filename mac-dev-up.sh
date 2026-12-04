@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # mac-dev-up: Safe macOS Dev Environment Updater
-# Version: 1.6.0
+# Version: 1.7.0
 # ==============================================================================
 
 set -euo pipefail
 IFS=$'\n\t'
 
-VERSION="1.6.0"
+VERSION="1.7.0"
 REPO_URL="https://raw.githubusercontent.com/luismiguelopes/mac-dev-up/main/mac-dev-up.sh"
 CHECKSUM_URL="https://raw.githubusercontent.com/luismiguelopes/mac-dev-up/main/mac-dev-up.sh.sha256"
 
@@ -40,6 +40,8 @@ BG_TIMEOUT=1800
 NOTIFY=true
 BREW_SKIP=""
 BREW_TIMEOUT=3600
+BOTTLE_REPO=""
+BOTTLE_TAG="sequoia"
 
 RUN_ALL=true
 DO_BREW=false
@@ -142,7 +144,8 @@ run_with_timeout() {
 # Command-line arguments (parsed after this) always take precedence.
 # Supported keys: MODE (safe|full), FAST (true|false), EXCLUDE (comma-separated modules),
 # SCHEDULE (Day,HH:MM for --install-cron), TIMEOUT (fast-mode per-module timeout in seconds),
-# NOTIFY (true|false), BREW_SKIP (comma-separated formulae), BREW_TIMEOUT (seconds, 0 = none)
+# NOTIFY (true|false), BREW_SKIP (comma-separated formulae), BREW_TIMEOUT (seconds, 0 = none),
+# BOTTLE_REPO (owner/repo with prebuilt bottles), BOTTLE_TAG (release tag, default sequoia)
 load_config() {
   local config_file="$HOME/.mac-dev-up.conf"
   [ -f "$config_file" ] || return 0
@@ -180,6 +183,13 @@ load_config() {
         ;;
       BREW_TIMEOUT)
         [[ "$value" =~ ^[0-9]+$ ]] && BREW_TIMEOUT="$value"
+        ;;
+      BOTTLE_REPO)
+        if [[ "$value" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then BOTTLE_REPO="$value"
+        else warn "Ignoring invalid BOTTLE_REPO '$value' (expected owner/repo)."; fi
+        ;;
+      BOTTLE_TAG)
+        [[ "$value" =~ ^[A-Za-z0-9_.-]+$ ]] && BOTTLE_TAG="$value"
         ;;
     esac
   done < "$config_file"
@@ -439,8 +449,10 @@ for arg in "$@"; do
       echo "  SCHEDULE=Day,HH:MM   (LaunchAgent schedule, default Sun,10:00)"
       echo "  TIMEOUT=seconds      (fast-mode per-module timeout, default 1800)"
       echo "  NOTIFY=true|false    (macOS notification at the end of the run)"
-      echo "  BREW_SKIP=f1,f2      (Homebrew formulae never upgraded, e.g. llvm,gcc)"
+      echo "  BREW_SKIP=f1,f2      (Homebrew formulae never built from source, e.g. llvm,gcc)"
       echo "  BREW_TIMEOUT=seconds (limit for brew formula upgrades, default 3600, 0 = none)"
+      echo "  BOTTLE_REPO=owner/repo (install prebuilt bottles from its GitHub release first)"
+      echo "  BOTTLE_TAG=tag       (release tag in BOTTLE_REPO, default sequoia)"
       exit 0
       ;;
     *) error "Unknown option: $arg" ;;
@@ -623,7 +635,7 @@ if [ "$IS_CRON_RUN" = false ]; then
   log "Pre-checks (v$VERSION)"
 else
   log "Silent Cron Run (v$VERSION)"
-  if pmset -g batt 2>/dev/null | grep -q "Battery Power"; then
+  if [[ "$(pmset -g batt 2>/dev/null || true)" == *"Battery Power"* ]]; then
     warn "Running on battery power — skipping scheduled run."
     exit 0
   fi
@@ -672,6 +684,39 @@ brew_upgradable() {
   printf '%s' "$list"
 }
 
+# Upgrades outdated formulae from prebuilt bottles published in BOTTLE_REPO's
+# release (see mac-dev-up-bottles), so Intel Macs skip the local source build.
+# manifest.txt lists dependencies before dependents:
+#   name|version|asset|bottle_file|sha256|build_seconds
+# Its fields end up in shell commands, so each one is validated first.
+brew_install_prebuilt() {
+  local brew_cmd=$1 base manifest outdated tmp name ver asset file sum want installed=""
+  [ -n "$BOTTLE_REPO" ] || return 0
+  base="https://github.com/$BOTTLE_REPO/releases/download/$BOTTLE_TAG"
+  log "Prebuilt bottles ($BOTTLE_REPO)"
+  if ! manifest=$(curl -fsSL --max-time 60 "$base/manifest.txt"); then
+    warn "Could not fetch $base/manifest.txt — falling back to brew upgrade."
+    return 0
+  fi
+  outdated=$("$brew_cmd" outdated --formula --verbose 2>/dev/null | grep -v '\[pinned' || true)
+  [ -n "$outdated" ] || return 0
+  tmp=$(mktemp -d)
+  while IFS='|' read -r name ver asset file sum _; do
+    [[ "$name" =~ ^[A-Za-z0-9@+._/-]+$ && "$ver" =~ ^[A-Za-z0-9+._,-]+$ ]] || continue
+    [[ "$asset" =~ ^[A-Za-z0-9@+._-]+$ && "$file" =~ ^[A-Za-z0-9@+._-]+\.bottle\.tar\.gz$ ]] || continue
+    [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || continue
+    want=$(printf '%s\n' "$outdated" | awk -v n="$name" '$1 == n { for (i = 1; i < NF; i++) if ($i == "<") print $(i + 1) }')
+    [ -n "$want" ] && [ "$want" = "$ver" ] || continue
+    if run "curl -fsSL --max-time 1800 -o '$tmp/$file' '$base/$asset' && echo '$sum  $tmp/$file' | shasum -a 256 -c - >/dev/null && HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 $brew_cmd install '$tmp/$file'"; then
+      installed="${installed:+$installed, }$name $ver"
+    fi
+    rm -f "$tmp/$file"
+  done <<< "$manifest"
+  rm -rf "$tmp"
+  if [ -n "$installed" ]; then success "Installed from prebuilt bottles: $installed"
+  else success "No outdated formulae with a prebuilt bottle."; fi
+}
+
 update_brew() {
   local brew_cmd="brew"
 
@@ -703,6 +748,8 @@ update_brew() {
 
   log "Homebrew update"
   run "$brew_cmd update"
+
+  brew_install_prebuilt "$brew_cmd"
 
   # Intel Macs no longer get bottles, so every formula upgrade is a source
   # build; BREW_SKIP keeps heavy ones (llvm, gcc) out and BREW_TIMEOUT caps it.
