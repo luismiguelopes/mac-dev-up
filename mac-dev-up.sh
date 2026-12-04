@@ -2,13 +2,13 @@
 
 # ==============================================================================
 # mac-dev-up: Safe macOS Dev Environment Updater
-# Version: 1.7.0
+# Version: 1.8.0
 # ==============================================================================
 
 set -euo pipefail
 IFS=$'\n\t'
 
-VERSION="1.7.0"
+VERSION="1.8.0"
 REPO_URL="https://raw.githubusercontent.com/luismiguelopes/mac-dev-up/main/mac-dev-up.sh"
 CHECKSUM_URL="https://raw.githubusercontent.com/luismiguelopes/mac-dev-up/main/mac-dev-up.sh.sha256"
 
@@ -42,6 +42,7 @@ BREW_SKIP=""
 BREW_TIMEOUT=3600
 BOTTLE_REPO=""
 BOTTLE_TAG="sequoia"
+BREW_HELD=""
 
 RUN_ALL=true
 DO_BREW=false
@@ -679,9 +680,14 @@ update_macos() {
 brew_upgradable() {
   local f list=""
   for f in $("$1" outdated --formula --quiet 2>/dev/null || true); do
-    in_csv_list "$f" "$BREW_SKIP" || in_csv_list "${f##*/}" "$BREW_SKIP" || list="$list$f"$'\n'
+    in_csv_list "$f" "$BREW_SKIP" || in_csv_list "${f##*/}" "$BREW_SKIP" ||
+      in_csv_list "$f" "$BREW_HELD" || list="$list$f"$'\n'
   done
   printf '%s' "$list"
+}
+
+version_gt() {
+  [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
 }
 
 # Upgrades outdated formulae from prebuilt bottles published in BOTTLE_REPO's
@@ -689,8 +695,12 @@ brew_upgradable() {
 # manifest.txt lists dependencies before dependents:
 #   name|version|asset|bottle_file|sha256|build_seconds
 # Its fields end up in shell commands, so each one is validated first.
+# Homebrew ships new versions all day, so a bottle can lag behind the latest
+# release; one that is still newer than what is installed is used anyway and
+# the formula is added to BREW_HELD, keeping it out of this run's source build.
 brew_install_prebuilt() {
-  local brew_cmd=$1 base manifest outdated tmp name ver asset file sum want installed=""
+  local brew_cmd=$1 base manifest outdated tmp name ver asset file sum want have v
+  local installed="" behind=""
   [ -n "$BOTTLE_REPO" ] || return 0
   base="https://github.com/$BOTTLE_REPO/releases/download/$BOTTLE_TAG"
   log "Prebuilt bottles ($BOTTLE_REPO)"
@@ -706,15 +716,28 @@ brew_install_prebuilt() {
     [[ "$asset" =~ ^[A-Za-z0-9@+._-]+$ && "$file" =~ ^[A-Za-z0-9@+._-]+\.bottle\.tar\.gz$ ]] || continue
     [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || continue
     want=$(printf '%s\n' "$outdated" | awk -v n="$name" '$1 == n { for (i = 1; i < NF; i++) if ($i == "<") print $(i + 1) }')
-    [ -n "$want" ] && [ "$want" = "$ver" ] || continue
+    [ -n "$want" ] || continue
+    if [ "$want" != "$ver" ]; then
+      have=""
+      for v in $(printf '%s\n' "$outdated" | awk -v n="$name" '$1 == n { s = $0; sub(/^[^(]*\(/, "", s); sub(/\).*$/, "", s); gsub(/,/, " ", s); print s }'); do
+        if [ -z "$have" ] || version_gt "$v" "$have"; then have=$v; fi
+      done
+      if [ -z "$have" ] || ! version_gt "$ver" "$have" || ! version_gt "$want" "$ver"; then continue; fi
+    fi
     if run "curl -fsSL --max-time 1800 -o '$tmp/$file' '$base/$asset' && echo '$sum  $tmp/$file' | shasum -a 256 -c - >/dev/null && HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 $brew_cmd install '$tmp/$file'"; then
       installed="${installed:+$installed, }$name $ver"
+      if [ "$want" != "$ver" ]; then
+        BREW_HELD="${BREW_HELD:+$BREW_HELD,}$name"
+        behind="${behind:+$behind, }$name $ver (latest $want)"
+      fi
     fi
     rm -f "$tmp/$file"
   done <<< "$manifest"
   rm -rf "$tmp"
   if [ -n "$installed" ]; then success "Installed from prebuilt bottles: $installed"
   else success "No outdated formulae with a prebuilt bottle."; fi
+  [ -n "$behind" ] && warn "Bottles one version behind; latest is left for the next run: $behind"
+  return 0
 }
 
 update_brew() {
@@ -749,6 +772,7 @@ update_brew() {
   log "Homebrew update"
   run "$brew_cmd update"
 
+  BREW_HELD=""
   brew_install_prebuilt "$brew_cmd"
 
   # Intel Macs no longer get bottles, so every formula upgrade is a source

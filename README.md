@@ -131,7 +131,7 @@ Instead of compiling locally, the bottles can be built on GitHub's Intel macOS r
 BOTTLE_REPO = luismiguelopes/mac-dev-up-bottles
 ```
 
-Before `brew upgrade`, the brew module reads the release's `manifest.txt` and, for every outdated formula whose bottle matches the version Homebrew wants, downloads it, verifies its SHA-256 against the manifest and installs it. Formulae without a matching bottle go through the normal upgrade, with `BREW_SKIP` and `BREW_TIMEOUT` applying as usual. GitHub retires its last Intel runner image in fall 2027.
+Before `brew upgrade`, the brew module reads the release's `manifest.txt` and, for every outdated formula whose bottle matches the version Homebrew wants, downloads it, verifies its SHA-256 against the manifest and installs it. Homebrew publishes new versions all day, so a bottle can be one version behind by the time mac-dev-up runs: if it is still newer than what is installed, it is installed anyway and that formula is left out of this run's source upgrade (it catches up on the next run). Formulae without a usable bottle go through the normal upgrade, with `BREW_SKIP` and `BREW_TIMEOUT` applying as usual. GitHub retires its last Intel runner image in fall 2027.
 
 ## Automated Weekly Updates
 
