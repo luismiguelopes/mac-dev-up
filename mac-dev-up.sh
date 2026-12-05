@@ -2,15 +2,16 @@
 
 # ==============================================================================
 # mac-dev-up: Safe macOS Dev Environment Updater
-# Version: 1.8.0
+# Version: 1.9.0
 # ==============================================================================
 
 set -euo pipefail
 IFS=$'\n\t'
 
-VERSION="1.8.0"
+VERSION="1.9.0"
 REPO_URL="https://raw.githubusercontent.com/luismiguelopes/mac-dev-up/main/mac-dev-up.sh"
 CHECKSUM_URL="https://raw.githubusercontent.com/luismiguelopes/mac-dev-up/main/mac-dev-up.sh.sha256"
+ORIG_ARGS=("$@")
 
 # -------------------- ENVIRONMENT RECOVERY --------------------
 # Ensures tools like brew, nvm, and asdf are found when run via LaunchAgent.
@@ -307,7 +308,8 @@ run_module() {
 
 # -------------------- AUTO-UPDATE --------------------
 check_updates() {
-  if [ "$IS_CRON_RUN" = true ]; then return; fi
+  # Set by the cron self-update before it re-executes, so the new copy doesn't loop.
+  if [ "${MAC_DEV_UP_REEXEC:-}" = 1 ]; then return; fi
   log "Checking for script updates..."
 
   # Single download: the file used for the version check is the same one that
@@ -328,11 +330,17 @@ check_updates() {
   fi
 
   warn "New version available: $remote_version (Current: $VERSION)"
-  read -p "Do you want to update mac-dev-up? (y/n) " -n 1 -r
-  echo
-  if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+  if [ "$DRY_RUN" = true ]; then
     rm -f "$tmp_script"
     return
+  fi
+  if [ "$IS_CRON_RUN" = false ]; then
+    read -p "Do you want to update mac-dev-up? (y/n) " -n 1 -r
+    echo
+    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+      rm -f "$tmp_script"
+      return
+    fi
   fi
 
   # Integrity check: verify SHA-256 against published checksum file.
@@ -359,6 +367,27 @@ check_updates() {
   fi
 
   install_path=$(command -v mac-dev-up || echo "/usr/local/bin/mac-dev-up")
+
+  # Cron runs have no sudo and nobody to answer a prompt: update only when the
+  # install is user-writable, swap it in with mv (bash reads a running script
+  # lazily, so overwriting it in place could break this very run), then re-exec.
+  if [ "$IS_CRON_RUN" = true ]; then
+    local staged
+    if [ ! -w "$install_path" ] || [ ! -w "$(dirname "$install_path")" ]; then
+      warn "$install_path is not writable without sudo — run mac-dev-up manually to update."
+      rm -f "$tmp_script" "$tmp_checksum"
+      return
+    fi
+    staged=$(mktemp "$install_path.XXXXXX")
+    cp "$tmp_script" "$staged"
+    chmod 755 "$staged"
+    mv -f "$staged" "$install_path"
+    rm -f "$tmp_script" "$tmp_checksum"
+    success "Updated to $remote_version — restarting with the new version."
+    export MAC_DEV_UP_REEXEC=1
+    exec "$install_path" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+  fi
+
   sudo cp "$tmp_script" "$install_path"
   sudo chmod +x "$install_path"
   rm -f "$tmp_script" "$tmp_checksum"

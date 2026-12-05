@@ -13,7 +13,7 @@
 - **Config File Support** — persist your preferences in `~/.mac-dev-up.conf` without passing flags every time.
 - **Selective Runs** — run only the modules you want with `--only`, or skip specific ones with `--exclude` even when running `--all`.
 - **Run Status at a Glance** — the result of every run is saved; `--status` shows how the last run went without digging through logs.
-- **Verified Auto-Update** — checks for newer versions and verifies the download against a SHA-256 checksum before installing; the update is refused if the checksum cannot be retrieved.
+- **Verified Auto-Update** — checks for newer versions and verifies the download against a SHA-256 checksum before installing; the update is refused if the checksum cannot be retrieved. Scheduled (`--cron`) runs update themselves without prompting when the installed copy is writable without sudo, then restart with the new version.
 - **Smart Tool Installation** — detects if Homebrew is missing and offers to install it on the fly.
 - **Sudo Heartbeat** — refreshes `sudo` in the background so you only need to enter your password once.
 - **Resilient Internet Check** — validates connectivity before proceeding.
